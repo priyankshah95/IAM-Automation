@@ -1,0 +1,247 @@
+
+#Implementing a passwordless, Zero Trust integration using Windows-based ServiceNow MID Server hosted in Azure Cloud. 
+Leveraging CyberArk Conjur for identity based token fetching and CyberArk AAM (Application Access Manager) for local credential resolution.
+By doing this, neither ServiceNow nor the MID Server configuration files store any static passwords. 
+Security authentication relies purely on Azure Managed Identities and cryptographic trust.
+
+#1) ServiceNow IntegrationHub: Using the CyberArk Spoke for ServiceNow. It offloads credential management entirely to ServiceNow’s secure credential store or an enterprise discovery MID server, completely 
+avoiding plaintext passwords in scripts.
+
+#2) CyberArk Identity Flows: Configuring an OAuth 2.0 mutual TLS (mTLS) webhook between ITSM (SNOW) and CyberArk. The identity verification happens at the network and token layer which in turn allows 
+an API workflow to trigger the CPM without any coded credentials.
+
+Use of mTLS and Outh
+
+
+| Integration Boundary | Security Protocol Used | What It Replaces |
+| :--- | :--- | :--- |
+| **MID Server ➔ Azure Infrastructure** | OAuth 2.0 (Azure Managed Identity JWT) | Hardcoded Azure Service Principal Secrets |
+| **MID Server ➔ CyberArk Conjur** | OAuth Token Exchange (`authn-azure`) | Static Conjur API Keys / Host Passwords |
+| **MID Server ➔ CyberArk PVWA API** | OIDC (OAuth 2.0 Identity Framework) | Vault CyberArk Admin/Application Passwords |
+| **AAM Client ➔ Central CyberArk Vault** | mTLS (X.509 Client Certificates) | Network IP whitelisting alone / plain API tokens |
+| **ServiceNow Cloud ➔ MID Server** | mTLS (Secure ECC/RSA Certificates) | Open inbound firewall rules / basic auth gateways |
+
+
+FLOW:
+
+[ ServiceNow Instance ] 
+          │ (Sends automation / job request)
+          ▼
+[ Azure Windows MID Server ] ──(Presents Azure JWT)──► [ CyberArk Conjur ]
+          │                                                    │
+    (AAM Resolves via SDK/CCP)                               (Validates Token)
+          │                                                    │
+          ▼                                                    ▼
+[ Target Endpoint / CPM ] ◄────────(Rotates/Changes via API)───┘
+
+
+
+1) Establishing Machine Identity in Azure & Conjur
+
+Instead of API keys, the Windows MID Server will authenticate to Conjur using its Azure System-Assigned Managed Identity.
+In the Azure Portal, go to your MID Server Windows Virtual Machine.
+Under Identity, toggle the Status to On for System-assigned managed identity. 
+Save and note the Object ID.
+In CyberArk Conjur, enable the Azure Authenticator (authn-azure) by loading the configuration policy.
+
+YAML
+
+# policy-authn-azure.yml
+- !policy
+  id: conjur/authn-azure/azure-prod
+  body:
+    - !webservice
+
+    - !group consumers
+
+    - !layer
+      id: mid-servers
+      annotations:
+        authn-azure/subscription-id: <your-azure-subscription-id>
+        authn-azure/resource-group: <your-azure-resource-group>
+
+    - !host
+      id: azure-mid-server-01
+      annotations:
+        authn-azure/system-assigned-identity: "true"
+
+    - !grant
+      role: !layer mid-servers
+      member: !host azure-mid-server-01
+
+
+
+
+2) Configure ServiceNow External Credential Storage (AAM)
+
+To allow the MID server to resolve credentials natively via AAM without storing raw strings in ServiceNow, Using the built in integrations.
+
+Logging into ServiceNow instance and installing the External Credential Storage plugin (com.snc.discovery.external_credentials).
+Upload the JavaPasswordSDK.jar (provided by your CyberArk AAM installation) to ServiceNow under MID Server > JAR Files. 
+(This file replicates automatically to our Azure Windows MID Server). On our Windows MID Server, configuring the CyberArk AAM parameter blocks inside the agent\config.xml file to point to our local AAM provider cache.
+
+xml
+<parameter name="ext.cred.provider" value="com.snc.discovery.credential.CyberArkCredentialResolver" />
+<parameter name="cyberark.app_id" value="ServiceNow_MID_Server" />
+
+3) The Zero Trust Automation Script (PowerShell)
+
+When an incident or a standard request triggers an immediate CPM password rotation from ServiceNow, the MID server runs this script.
+The script obtains an Azure Metadata Token, converts it into a Conjur Access Token, and uses that dynamic, short-lived identity to authorize the CPM trigger API call. 
+No passwords are used
+
+PowerShell
+
+# 1. Fetch the local Azure Managed Identity JWT from the Azure IMDS Metadata Endpoint
+$AzureImdsUrl = "http://169.254.169"
+$AzureResponse = Invoke-RestMethod -Uri $AzureImdsUrl -Method Get -Headers @{ "Metadata"="true" }
+$AzureJwt = $AzureResponse.access_token
+
+# 2. Authenticate to CyberArk Conjur using the Azure JWT to get a Conjur token
+$ConjurAuthUrl = "https://<your-conjur-url>/authn-azure/azure-prod/azure-mid-server-01/authenticate"
+$ConjurHeaders = @{ "Content-Type" = "application/x-www-form-urlencoded" }
+$ConjurBody = "jwt=$AzureJwt"
+$ConjurToken = Invoke-RestMethod -Uri $ConjurAuthUrl -Method Post -Headers $ConjurHeaders -Body $ConjurBody
+$Base64ConjurToken = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($ConjurToken))
+
+# 3. Use the dynamic Conjur Token to sign into CyberArk PVWA WebServices
+$PvwaLogonUrl = "https://<your-pvwa-url>/PasswordVault/API/auth/OIDC/Logon"
+$LogonHeaders = @{
+    "Authorization" = "Bearer $Base64ConjurToken"
+    "Content-Type"  = "application/json"
+}
+$PvwaResponse = Invoke-RestMethod -Uri $PvwaLogonUrl -Method Post -Headers $LogonHeaders
+$PvwaSessionToken = $PvwaResponse.CyberArkLogonResult
+
+# 4. Safely trigger the immediate CPM Password Change for the target account
+$CpmHeaders = @{
+    "Authorization" = $PvwaSessionToken
+    "Content-Type"  = "application/json"
+}
+$TargetAccountId = "$env:SNC_ACCOUNT_ID" # Passed dynamically by ServiceNow
+$ChangeUri = "https://<your-pvwa-url>/PasswordVault/API/Accounts/$TargetAccountId/InitiateCPMChange"
+
+Invoke-RestMethod -Uri $ChangeUri -Method Post -Headers $CpmHeaders -Body "{}"
+Write-Host "Zero-Trust CPM Rotation successfully triggered for Account ID: $TargetAccountId"
+
+Instead of Powershell: Using REST API with Json Payloads
+{
+  "integration_name": "ServiceNow_MID_Server_CyberArk_ZeroTrust_Trigger",
+  "environment": {
+    "runner_platform": "Azure_Windows_MID_Server",
+    "target_pvwa_url": "https://<your-pvwa-url>"
+  },
+  "execution_steps": [
+    {
+      "step_number": 1,
+      "name": "Fetch_Azure_Managed_Identity_Token",
+      "request": {
+        "method": "GET",
+        "url": "http://169.254.169",
+        "headers": {
+          "Metadata": "true"
+        }
+      },
+      "response_mapping": {
+        "extracted_variable": "$.access_token",
+        "save_as": "azure_jwt"
+      }
+    },
+    {
+      "step_number": 2,
+      "name": "Authenticate_To_CyberArk_Conjur",
+      "request": {
+        "method": "POST",
+        "url": "https://<your-conjur-url>/authn-azure/azure-prod/azure-mid-server-01/authenticate",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        "body_payload": {
+          "jwt": "{{azure_jwt}}"
+        }
+      },
+      "response_mapping": {
+        "extracted_variable": "$",
+        "transform": "base64_encode",
+        "save_as": "base64_conjur_token"
+      }
+    },
+    {
+      "step_number": 3,
+      "name": "Login_To_CyberArk_PVWA",
+      "request": {
+        "method": "POST",
+        "url": "https://<your-pvwa-url>/PasswordVault/API/auth/OIDC/Logon",
+        "headers": {
+          "Authorization": "Bearer {{base64_conjur_token}}",
+          "Content-Type": "application/json"
+        },
+        "body_payload": {}
+      },
+      "response_mapping": {
+        "extracted_variable": "$.CyberArkLogonResult",
+        "save_as": "pvwa_session_token"
+      }
+    },
+    {
+      "step_number": 4,
+      "name": "Trigger_CPM_Password_Change",
+      "request": {
+        "method": "POST",
+        "url": "https://<your-pvwa-url>/PasswordVault/API/Accounts/{{target_account_id}}/InitiateCPMChange",
+        "headers": {
+          "Authorization": "{{pvwa_session_token}}",
+          "Content-Type": "application/json"
+        },
+        "body_payload": {}
+      },
+      "response_mapping": {
+        "expected_status": 200,
+        "success_message": "Zero-Trust CPM Rotation successfully triggered."
+      }
+    }
+  ]
+}
+
+
+
+4) Mapping the Flow in ServiceNow Execution (ITSM Tool Configuration)
+
+Create a Flow Designer workflow triggered by defined ITSM conditions (e.g., incident resolution or password reset catalog item submission).
+Add a Custom PowerShell Action assigned specifically to run on your Azure Windows MID Server.
+Pass variables dynamically (like the AccountID mapping to $env:SNC_ACCOUNT_ID) instead of hardcoding any data.
+
+ ServiceNow REST Message Definition
+ <?xml version="1.0" encoding="UTF-8"?>
+<unload unload_date="2026-07-09 23:12:00">
+    <sys_rest_message action="INSERT_OR_UPDATE">
+        <access>package_private</access>
+        <client_id/>
+        <client_secret/>
+        <description>Zero Trust dynamic integration to trigger CyberArk CPM actions without static credentials.</description>
+        <endpoint>https://&lt;your-pvwa-url&gt;/PasswordVault/API/Accounts/${target_account_id}/InitiateCPMChange</endpoint>
+        <name>CyberArk ZeroTrust CPM Trigger</name>
+        <sys_class_name>sys_rest_message</sys_class_name>
+        <sys_id>ca_cpm_zero_trust_trigger_001</sys_id>
+        <use_mutual_auth>false</use_mutual_auth>
+    </sys_rest_message>
+    <sys_rest_message_fn action="INSERT_OR_UPDATE">
+        <function_name>InitiateCPMChange</function_name>
+        <http_method>post</http_method>
+        <lock>false</lock>
+        <rest_message display_value="CyberArk ZeroTrust CPM Trigger">ca_cpm_zero_trust_trigger_001</rest_message>
+        <sys_class_name>sys_rest_message_fn</sys_class_name>
+        <sys_id>ca_cpm_fn_001</sys_id>
+        <use_mid_server display_value="Your_Azure_MID_Server">true</use_mid_server>
+    </sys_rest_message_fn>
+    <sys_rest_message_headers action="INSERT_OR_UPDATE">
+        <name>Authorization</name>
+        <value>${dynamic_pvwa_session_token}</value>
+        <rest_message_fn display_value="InitiateCPMChange">ca_cpm_fn_001</rest_message_fn>
+    </sys_rest_message_headers>
+    <sys_rest_message_headers action="INSERT_OR_UPDATE">
+        <name>Content-Type</name>
+        <value>application/json</value>
+        <rest_message_fn display_value="InitiateCPMChange">ca_cpm_fn_001</rest_message_fn>
+    </sys_rest_message_headers>
+</unload>
