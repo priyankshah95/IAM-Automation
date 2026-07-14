@@ -1,0 +1,50 @@
+
+# Scripts
+
+1)Define the Machine Identity (Conjur Policy): Defining our ITSM automation script as a trusted "host" inside CyberArk Conjur.
+
+2)Passwordless Script (PowerShell with Conjur Token): The script authenticates to Conjur using its machine identity certificate or a dynamic 
+environment token. It never handles a raw CyberArk password
+
+
+#Machine Identity: The ITSM runner or execution server is assigned a unique, cryptographic identity (via TLS certificates, IAM roles, or JWT tokens).
+#Just-In-Time Token: The script presents its machine identity to CyberArk Conjur to receive a short-lived access token.
+#Privileged REST API Call: The script uses this temporary token to directly authenticate to the PVWA and trigger the CPM action
+
+
+
+1)Define the Machine Identity (Conjur Policy): YAML
+# itsm-automation-policy.yml
+- !policy
+  id: itsm-automation
+  body:
+    - !host
+      id: itsm-runner-01
+      annotations:
+        authn/api-key: true # Or use JWT/OIDC authentication for cloud runners
+
+
+2)Passwordless Script (PowerShell with Conjur Token):
+# 1. Fetch a short-lived Conjur Access Token using Machine Identity
+# The Conjur API key or certificate is injected dynamically by the runner environment
+$ConjurAuthUrl = "https://<your-conjur-url>/authn/conjur/host%2Fitsm-automation%2Fitsm-runner-01/authenticate"
+$ConjurToken = Invoke-RestMethod -Uri $ConjurAuthUrl -Method Post -Body $env:CONJUR_API_KEY -ContentType "text/plain"
+$Base64Token = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($ConjurToken))
+
+# 2. Authenticate to CyberArk PVWA using the Conjur Identity Token
+# PVWA must be configured to trust Conjur JWT/OIDC tokens
+$PvwaLogonUrl = "https://<your-pvwa-url>/PasswordVault/API/auth/OIDC/Logon"
+$LogonHeaders = @{
+    "Authorization" = "Bearer $Base64Token"
+    "Content-Type"  = "application/json"
+}
+$PvwaResponse = Invoke-RestMethod -Uri $PvwaLogonUrl -Method Post -Headers $LogonHeaders
+$SessionToken = $PvwaResponse.CyberArkLogonResult
+
+# 3. Trigger the CPM Password Change
+$CpmHeaders = @{
+    "Authorization" = $SessionToken
+    "Content-Type"  = "application/json"
+}
+$ChangeUri = "https://<your-pvwa-url>/PasswordVault/API/Accounts/<AccountID>/InitiateCPMChange"
+Invoke-RestMethod -Uri $ChangeUri -Method Post -Headers $CpmHeaders -Body "{}"
